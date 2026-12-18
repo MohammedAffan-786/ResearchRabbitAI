@@ -524,6 +524,8 @@ const safeStorage = {
 class ClientScholarlyEngine {
   private papersKey = 'rr_papers_cache_v2';
   private collectionsKey = 'rr_collections_cache_v2';
+  private searchCache = new Map<string, { result: SearchResult; expiresAt: number }>();
+  private readonly searchCacheTtlMs = 5 * 60 * 1000;
 
   constructor() {
     this.ensureInitialized();
@@ -581,15 +583,29 @@ class ClientScholarlyEngine {
   }
 
   savePaper(paper: Paper) {
+    this.savePapers([paper]);
+  }
+
+  savePapers(newPapers: Paper[]) {
+    if (!newPapers.length) return;
     try {
       const { papers } = this.getPapers();
-      const existingIdx = papers.findIndex(p => p.id === paper.id);
-      if (existingIdx >= 0) {
-        papers[existingIdx] = { ...papers[existingIdx], ...paper };
-      } else {
-        papers.unshift(paper);
+      const indexById = new Map<string, number>();
+      papers.forEach((p, idx) => indexById.set(p.id, idx));
+      const toPrepend: Paper[] = [];
+
+      for (const paper of newPapers) {
+        const existingIdx = indexById.get(paper.id);
+        if (existingIdx !== undefined) {
+          papers[existingIdx] = { ...papers[existingIdx], ...paper };
+        } else {
+          indexById.set(paper.id, -1);
+          toPrepend.push(paper);
+        }
       }
-      safeStorage.setItem(this.papersKey, JSON.stringify(papers));
+      const merged = toPrepend.length ? [...toPrepend, ...papers] : papers;
+      // Keep storage bounded to 200 papers so localStorage stays fast
+      safeStorage.setItem(this.papersKey, JSON.stringify(merged.slice(0, 200)));
     } catch {
       // Ignore
     }
@@ -703,6 +719,27 @@ class ClientScholarlyEngine {
     const startTime = Date.now();
     const query = filters.query?.trim() || '';
     const searchQuery = query || 'machine learning transformers';
+    const selectedProvider = (filters.provider || filters.source || 'all').toLowerCase();
+
+    const cacheKey = JSON.stringify({
+      q: searchQuery.toLowerCase(),
+      ys: filters.yearStart || null,
+      ye: filters.yearEnd || null,
+      mc: filters.minCitations || null,
+      f: filters.fieldOfStudy || null,
+      oa: !!filters.openAccessOnly,
+      sb: filters.sortBy || 'relevance',
+      p: selectedProvider
+    });
+
+    const cachedEntry = this.searchCache.get(cacheKey);
+    if (cachedEntry && cachedEntry.expiresAt > Date.now()) {
+      return {
+        ...cachedEntry.result,
+        queryTimeMs: Math.max(1, Date.now() - startTime),
+        cached: true
+      };
+    }
 
     // 1. Search local curated and cached papers using token relevance scoring
     const { papers: localPapers } = this.getPapers();
@@ -717,8 +754,8 @@ class ClientScholarlyEngine {
       localMatches = [...localPapers];
     }
 
-    // 2. Query global scholarly registries in parallel with resilient timeout
-    const fetchWithTimeout = async (url: string, timeoutMs = 4500) => {
+    // 2. Query global scholarly registries in parallel with fast timeout
+    const fetchWithTimeout = async (url: string, timeoutMs = 2000) => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
@@ -735,71 +772,91 @@ class ClientScholarlyEngine {
     let europePmcPapers: Paper[] = [];
     let openAlexPapers: Paper[] = [];
 
-    const fetchTasks: Promise<void>[] = [
-      // Provider 1: Crossref (150M+ DOIs, unblocked, high performance)
-      (async () => {
-        try {
-          const crUrl = `https://api.crossref.org/works?query=${encodeURIComponent(searchQuery)}&rows=25&mailto=researchrabbitai@gmail.com`;
-          const res = await fetchWithTimeout(crUrl, 4500);
-          if (res.ok) {
-            const data = await res.json();
-            if (data?.message?.items && Array.isArray(data.message.items)) {
-              crossrefPapers = data.message.items.map(mapCrossrefItemToPaper);
-            }
-          }
-        } catch {
-          // Gracefully continue
-        }
-      })(),
+    const wantCrossref = selectedProvider === 'all' || selectedProvider === 'crossref';
+    const wantEuropePmc = selectedProvider === 'all' || selectedProvider === 'europepmc';
+    const wantOpenAlex = selectedProvider === 'all' || selectedProvider === 'openalex';
 
-      // Provider 2: Europe PMC (45M+ Life Sciences & Biomedical publications, unblocked)
-      (async () => {
-        try {
-          const epmcUrl = `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(searchQuery)}&format=json&pageSize=25`;
-          const res = await fetchWithTimeout(epmcUrl, 4500);
-          if (res.ok) {
-            const data = await res.json();
-            if (data?.resultList?.result && Array.isArray(data.resultList.result)) {
-              europePmcPapers = data.resultList.result.map(mapEuropePmcItemToPaper);
-            }
-          }
-        } catch {
-          // Gracefully continue
-        }
-      })(),
+    const fetchTasks: Promise<void>[] = [];
 
-      // Provider 3: OpenAlex (250M+ Scholarly Network)
-      (async () => {
-        try {
-          const oaUrl = `https://api.openalex.org/works?search=${encodeURIComponent(searchQuery)}&per_page=25`;
-          const res = await fetchWithTimeout(oaUrl, 3500);
-          if (res.ok) {
-            const data = await res.json();
-            if (data?.results && Array.isArray(data.results)) {
-              openAlexPapers = data.results.map(mapOpenAlexWorkToPaper);
+    if (wantCrossref) {
+      fetchTasks.push(
+        (async () => {
+          try {
+            const crUrl = `https://api.crossref.org/works?query=${encodeURIComponent(searchQuery)}&rows=15&mailto=researchrabbitai@gmail.com`;
+            const res = await fetchWithTimeout(crUrl, 2000);
+            if (res.ok) {
+              const data = await res.json();
+              if (data?.message?.items && Array.isArray(data.message.items)) {
+                crossrefPapers = data.message.items.map(mapCrossrefItemToPaper);
+              }
             }
+          } catch {
+            // Gracefully continue
           }
-        } catch {
-          // Rate-limit or offline fallback
-        }
-      })()
-    ];
+        })()
+      );
+    }
 
-    await Promise.allSettled(fetchTasks);
+    if (wantEuropePmc) {
+      fetchTasks.push(
+        (async () => {
+          try {
+            const epmcUrl = `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(searchQuery)}&format=json&pageSize=15`;
+            const res = await fetchWithTimeout(epmcUrl, 2000);
+            if (res.ok) {
+              const data = await res.json();
+              if (data?.resultList?.result && Array.isArray(data.resultList.result)) {
+                europePmcPapers = data.resultList.result.map(mapEuropePmcItemToPaper);
+              }
+            }
+          } catch {
+            // Gracefully continue
+          }
+        })()
+      );
+    }
+
+    if (wantOpenAlex) {
+      fetchTasks.push(
+        (async () => {
+          try {
+            const oaUrl = `https://api.openalex.org/works?search=${encodeURIComponent(searchQuery)}&per_page=15`;
+            const res = await fetchWithTimeout(oaUrl, 2000);
+            if (res.ok) {
+              const data = await res.json();
+              if (data?.results && Array.isArray(data.results)) {
+                openAlexPapers = data.results.map(mapOpenAlexWorkToPaper);
+              }
+            }
+          } catch {
+            // Rate-limit or offline fallback
+          }
+        })()
+      );
+    }
+
+    if (fetchTasks.length > 0) {
+      await Promise.race([
+        Promise.allSettled(fetchTasks),
+        new Promise<void>(resolve => setTimeout(resolve, 2100))
+      ]);
+    }
 
     // 3. Deduplicate across local and federated providers
     const seenTitles = new Set<string>();
     const seenDois = new Set<string>();
     const combined: Paper[] = [];
+    const newlyFetched: Paper[] = [];
+    const localIds = new Set(localMatches.map(p => p.id));
 
     const normalizeTitle = (t: string) => t.toLowerCase().replace(/[^a-z0-9]/g, '');
 
-    // Priority order: local matches first, then Crossref, Europe PMC, OpenAlex
+    // Priority order: local matches first, then OpenAlex, Crossref, Europe PMC
     const allCandidates = [
       ...localMatches,
+      ...openAlexPapers,
       ...crossrefPapers,
-      ...europePmcPapers,
-      ...openAlexPapers
+      ...europePmcPapers
     ];
 
     for (const p of allCandidates) {
@@ -813,8 +870,13 @@ class ClientScholarlyEngine {
       if (nDoi) seenDois.add(nDoi);
 
       combined.push(p);
-      this.savePaper(p);
+      if (!localIds.has(p.id)) {
+        newlyFetched.push(p);
+      }
     }
+
+    // Single batched localStorage write instead of per-paper writes
+    this.savePapers(newlyFetched);
 
     // 4. Apply user filters
     let results = combined;
@@ -845,7 +907,7 @@ class ClientScholarlyEngine {
       });
     }
 
-    return {
+    const searchResult: SearchResult = {
       papers: results,
       totalResults: Math.max(results.length, 250000000),
       page: 1,
@@ -864,6 +926,17 @@ class ClientScholarlyEngine {
       ],
       cached: false
     };
+
+    if (this.searchCache.size > 50) {
+      const oldestKey = this.searchCache.keys().next().value;
+      if (oldestKey) this.searchCache.delete(oldestKey);
+    }
+    this.searchCache.set(cacheKey, {
+      result: searchResult,
+      expiresAt: Date.now() + this.searchCacheTtlMs
+    });
+
+    return searchResult;
   }
 
   getWeeklyActivity(): WeeklyActivityDay[] {

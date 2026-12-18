@@ -26,14 +26,21 @@ const safeFetchJson = async <T>(
   fallback?: () => T | Promise<T>,
   fallbackDefault?: T
 ): Promise<T> => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1500);
   try {
-    const res = await fetch(url, options);
+    const res = await fetch(url, {
+      ...options,
+      signal: options?.signal ?? controller.signal,
+    });
+    clearTimeout(timer);
     const contentType = res.headers.get('content-type') || '';
     if (res.ok && contentType.includes('application/json')) {
       return await res.json();
     }
   } catch (err) {
-    // Backend unreachable, network error or offline mode
+    clearTimeout(timer);
+    // Backend unreachable, timed out, or offline mode
   }
   if (fallback) {
     try {
