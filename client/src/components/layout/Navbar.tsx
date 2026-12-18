@@ -21,6 +21,7 @@ import {
   Cpu
 } from 'lucide-react';
 import { useResearchStore } from '../../store/useResearchStore';
+import { InstallPWAButton } from '../common/InstallPWAButton';
 
 export type ActiveTab =
   | 'dashboard'
@@ -186,13 +187,10 @@ export const Navbar: React.FC<NavbarProps> = ({
             </form>
           </div>
 
-          {/* RIGHT: System Status + Action Controls */}
+          {/* RIGHT: Action Controls */}
           <div className="flex items-center gap-2 sm:gap-2.5">
-            {/* Live Local Engine Status Pill */}
-            <div className="hidden lg:flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/20 text-[11px] text-emerald-700 dark:text-emerald-400 font-semibold select-none shadow-2xs">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-              <span>Local engine ready</span>
-            </div>
+            {/* PWA Install Button (Desktop & Mobile) */}
+            <InstallPWAButton />
 
             {/* Ingest PDF Button */}
             <button

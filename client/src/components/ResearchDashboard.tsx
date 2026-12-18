@@ -84,10 +84,6 @@ export const ResearchDashboard: React.FC<ResearchDashboardProps> = ({ onOpenPape
         </div>
 
         <div className="flex items-center gap-2.5">
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/20 text-xs font-semibold text-emerald-700 dark:text-emerald-400 shadow-2xs">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-            <span>System online</span>
-          </div>
           <button
             onClick={() => setActiveTab('search')}
             className="p-2 rounded-xl bg-white dark:bg-[#161c2c] border border-slate-200 dark:border-white/10 text-slate-500 hover:text-slate-900 dark:hover:text-white shadow-2xs transition-colors cursor-pointer"
